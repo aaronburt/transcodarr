@@ -42,8 +42,18 @@ Download from [releases](https://github.com/aaronburt/transcodarr/releases/lates
 ```sh
 transcodarr run                          # watch and encode
 transcodarr encode movie.mkv -p h264     # encode one file
+transcodarr --dry-run /media/in/movie.mkv # see what the watcher would do
 transcodarr profiles                     # list profiles
 ```
+
+`--dry-run` shows the watcher's profile, output path,
+stream actions, and what would happen to the original.
+See the [dry-run reference](docs/reference.md#dry-run).
+
+Transcodarr looks for `./transcodarr.toml` first, then `~/.transcodarr/transcodarr.toml`. Pass
+`--config FILE` to use a specific file, for example `transcodarr run --config ./transcodarr.toml`.
+A first `transcodarr run` in a terminal with neither config asks for input and output folders and
+a default profile, then saves your config under `~/.transcodarr`.
 
 ## Config
 

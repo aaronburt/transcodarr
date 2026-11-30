@@ -292,8 +292,7 @@ impl Destination {
             .args(&profile.input_args)
             .arg("-i")
             .arg(input)
-            .args(&profile.args)
-            .args(source.audio_args(profile))
+            .args(source.output_args(profile))
             .args(["-loglevel", "level+error", "-progress", "pipe:1", "-nostats"])
             .arg(&tmp.0)
             .stdout(Stdio::piped())
@@ -327,14 +326,16 @@ impl Destination {
 
 #[derive(Deserialize, Serialize)]
 pub struct Media {
-    streams: Vec<Stream>,
+    pub streams: Vec<Stream>,
     format: Format,
 }
 
 #[derive(Deserialize, Serialize)]
-struct Stream {
-    codec_name: Option<String>,
-    codec_type: String,
+pub struct Stream {
+    #[serde(default, skip_serializing)]
+    pub index: usize,
+    pub codec_name: Option<String>,
+    pub codec_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -354,6 +355,10 @@ struct DurationTag {
 }
 
 impl Stream {
+    pub fn is_attached_picture(&self) -> bool {
+        self.disposition.attached_pic != 0
+    }
+
     fn duration(&self) -> Option<f64> {
         if let Some(value) = self.duration.as_deref().and_then(seconds) {
             return Some(value);
@@ -383,21 +388,26 @@ struct Format {
 
 impl Media {
     fn main_video(&self) -> Option<&Stream> {
-        self.streams.iter().find(|s| s.codec_type == "video" && s.disposition.attached_pic == 0)
+        self.streams.iter().find(|s| s.codec_type == "video" && !s.is_attached_picture())
     }
 
     pub fn video_codec(&self) -> Option<&str> {
         self.main_video()?.codec_name.as_deref()
     }
 
-    pub fn audio_args(&self, profile: &Profile) -> Vec<String> {
-        self.streams
+    pub fn skipped_codec(&self, profile: &Profile) -> Option<&str> {
+        self.video_codec().filter(|name| profile.skip_codecs.iter().any(|c| c.eq_ignore_ascii_case(name)))
+    }
+
+    pub fn output_args(&self, profile: &Profile) -> Vec<String> {
+        let overrides = self
+            .streams
             .iter()
             .filter(|s| s.codec_type == "audio")
             .enumerate()
             .filter(|(_, s)| profile.reencodes(s.codec_name.as_deref()))
-            .flat_map(|(track, _)| profile.track_audio_args(track))
-            .collect()
+            .flat_map(|(track, _)| profile.track_audio_args(track));
+        profile.args.iter().cloned().chain(overrides).collect()
     }
 
     fn duration(&self) -> Option<f64> {
@@ -408,11 +418,17 @@ impl Media {
         let mut lengths: Vec<_> = self
             .streams
             .iter()
-            .filter(|s| s.codec_type == kind && s.disposition.attached_pic == 0)
+            .filter(|s| s.codec_type == kind && !s.is_attached_picture())
             .map(|s| s.duration().or_else(|| if self.streams.len() == 1 { self.duration() } else { None }))
             .collect::<Option<_>>()?;
         lengths.sort_unstable_by(f64::total_cmp);
         Some(lengths)
+    }
+
+    pub fn has_verifiable_durations(&self) -> bool {
+        self.duration().is_some()
+            && self.track_durations("video").is_some()
+            && self.track_durations("audio").is_some()
     }
 
     fn stream_counts(&self) -> HashMap<(&str, u8), usize> {
@@ -472,7 +488,7 @@ pub fn probe(tool: &Path, input: &Path, ignore_errors: bool) -> Result<Media, Er
             "-v",
             "level+error",
             "-show_entries",
-            "format=duration:stream=codec_name,codec_type,width,height,r_frame_rate,duration:stream_disposition=attached_pic:stream_tags=DURATION",
+            "format=duration:stream=index,codec_name,codec_type,width,height,r_frame_rate,duration:stream_disposition=attached_pic:stream_tags=DURATION",
             "-of",
             "json",
         ])

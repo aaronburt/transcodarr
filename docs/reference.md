@@ -13,6 +13,25 @@ Everything the [README](../README.md) leaves out.
 
 `jobs` files encode at once (default 1). A restart picks up claimed files. If the output already exists for an interrupted job, the original moves to `done/` even when deletion is enabled. Name collisions in `done/` and `failed/` use numbered prefixes.
 
+## Dry run
+
+```sh
+transcodarr --dry-run /media/in/anime/episode.mkv
+```
+
+`--dry-run` uses the profile and output directory assigned to the file's watch folder. For a file outside the
+watched folders, it shows what would happen if you placed the file directly in the main input folder.
+It reports ignored names and extensions, output collisions, and codec skips.
+
+For a planned encode, it shows the effective FFmpeg arguments, including any per-track audio overrides.
+It lists which streams are copied, encoded, or omitted for supported explicit maps. With automatic selection
+or more complex FFmpeg syntax, it lists the source streams and leaves mapping and codec selection to FFmpeg.
+The source disposition reflects `delete_source` and `preserve_duration`. Deletion depends on verifying the
+actual encode, and the live watcher still waits for a stable file before claiming it.
+
+`--dry-run` uses an existing config and probes eligible inputs with ffprobe. It leaves the source, config, and
+output folders untouched.
+
 ## Docker image
 
 The image is [distroless](https://github.com/GoogleContainerTools/distroless). It holds Transcodarr, ffmpeg and
@@ -39,6 +58,20 @@ The bundled ffmpeg is GPL. The exact build is pinned in the `Dockerfile`, and it
 plus the build scripts in BtbN/FFmpeg-Builds.
 
 ## Config
+
+Transcodarr uses the file passed with `--config FILE` directly. Otherwise it looks for
+`transcodarr.toml` in the current directory and falls back to `~/.transcodarr/transcodarr.toml`
+if the local file is missing.
+Relative paths in a config are interpreted from the working directory.
+
+If neither default config exists, `transcodarr run` in a terminal asks for the input folder, output
+folder, and default profile. Press Enter to accept `~/.transcodarr/in`, `~/.transcodarr/out`, and
+H.264 in MP4. You can also choose HEVC in Matroska. The wizard saves absolute media paths in the
+per-user config and keeps source files after encoding.
+
+For scripts and services, supply an existing config or pass `--default-config FILE` to copy a
+template to the selected path if it is missing. This also works with an explicit `--config` path.
+`--dry-run` always requires an existing config.
 
 | Key | Default | What |
 | --- | --- | --- |
@@ -169,7 +202,8 @@ With `log_file` set, `run` appends one JSON object per line. Each has `time` (Un
 
 | File | What |
 | --- | --- |
-| `main.rs` | argument parsing and the three commands |
+| `main.rs` | argument parsing and command dispatch |
+| `plan.rs` | read-only watcher plans |
 | `config.rs` | the TOML config and profiles |
 | `scan.rs` | the watch loop and done/failed moves |
 | `encode.rs` | running ffmpeg and reading its progress |
