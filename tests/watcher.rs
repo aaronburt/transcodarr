@@ -167,6 +167,177 @@ fn listed_audio_codecs_are_reencoded_per_track() {
 }
 
 #[test]
+fn dry_run_uses_the_watch_folder_and_reports_stream_actions_without_writing() {
+    let f = Fixture::new();
+    f.clip_with_audio("aac", "flac");
+    fs::create_dir(f.path("in/anime")).unwrap();
+    fs::rename(f.path("in/clip.mkv"), f.path("in/anime/clip.mkv")).unwrap();
+    f.config("[folders]", "[folders]\nanime = \"hevc\"");
+    f.config("profile = \"hevc\"", "profile = \"h264\"");
+    f.config("output_name = \"{name}\"", "output_name = \"{name}-{profile}\"");
+    f.config("ffmpeg = \"ffmpeg\"", "ffmpeg = \"unavailable-test-ffmpeg\"");
+    f.config(
+        "skip_codecs = [\"hevc\", \"av1\"]",
+        "skip_codecs = [\"hevc\", \"av1\"]\naudio_reencode = [\"flac\"]\naudio_args = [\"-c\", \"libopus\"]",
+    );
+    let input = f.path("in/anime/clip.mkv");
+    let original = fs::read(&input).unwrap();
+    let config = fs::read(f.path("config.toml")).unwrap();
+    let result = success(f.cli(&["--dry-run", input.to_str().unwrap()]).output().unwrap());
+    let plan = String::from_utf8(result.stdout).unwrap();
+    assert!(plan.contains("Profile: hevc"), "{plan}");
+    assert!(
+        plan.contains(&format!(
+            "Planned output: {}",
+            Path::new("out").join("anime").join("clip-hevc.mkv").display()
+        )),
+        "{plan}"
+    );
+    assert!(plan.contains("input #0 video (mpeg4) -> output #0: encode with libx265"), "{plan}");
+    assert!(plan.contains("input #1 audio (aac) -> output #1: copy"), "{plan}");
+    assert!(plan.contains("input #2 audio (flac) -> output #2: encode with libopus"), "{plan}");
+    assert!(plan.contains("Original on success: delete only if"), "{plan}");
+    assert_eq!(fs::read(&input).unwrap(), original);
+    assert_eq!(fs::read(f.path("config.toml")).unwrap(), config);
+    assert_eq!(fs::read_dir(f.path("in/anime")).unwrap().count(), 1);
+    assert!(!f.path("out").exists());
+    assert!(!f.path("transcodarr.jsonl").exists());
+
+    // Metadata-based maps are resolved by FFmpeg.
+    f.config("0:a?", "0:a:m:language:eng?");
+    let result = success(f.cli(&["--dry-run", "in/anime/clip.mkv"]).output().unwrap());
+    let plan = String::from_utf8(result.stdout).unwrap();
+    assert!(plan.contains("FFmpeg resolves this profile's stream mapping"), "{plan}");
+    assert!(plan.contains("0:a:m:language:eng?"), "{plan}");
+    assert!(plan.contains("input #2 audio (flac)"), "{plan}");
+}
+
+#[test]
+fn dry_run_reports_skips_and_collisions() {
+    let f = Fixture::new();
+    f.clip();
+    f.config("skip_codecs = [\"hevc\", \"av1\"]", "skip_codecs = [\"MPEG4\"]");
+    let result = success(f.cli(&["--dry-run", "in/clip.mkv"]).output().unwrap());
+    let plan = String::from_utf8(result.stdout).unwrap();
+    assert!(plan.contains("Action: skip encoding (already mpeg4)"), "{plan}");
+    assert!(plan.contains("Original: archive in"), "{plan}");
+
+    fs::create_dir(f.path("out")).unwrap();
+    fs::write(f.path("out/clip.mkv"), b"existing output").unwrap();
+    let result = success(f.cli(&["--dry-run", "in/clip.mkv"]).output().unwrap());
+    let plan = String::from_utf8(result.stdout).unwrap();
+    assert!(plan.contains("Action: wait (output already exists)"), "{plan}");
+    assert!(plan.contains("Original: leave in place"), "{plan}");
+    assert_eq!(fs::read(f.path("out/clip.mkv")).unwrap(), b"existing output");
+    assert_eq!(fs::read_dir(f.path("out")).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(f.path("in")).unwrap().count(), 1);
+
+    fs::rename(f.path("in/clip.mkv"), f.path("in/sample-clip.mkv")).unwrap();
+    let result = success(f.cli(&["--dry-run", "in/sample-clip.mkv"]).output().unwrap());
+    let plan = String::from_utf8(result.stdout).unwrap();
+    assert!(plan.contains("Action: ignore (matches an ignore pattern)"), "{plan}");
+}
+
+#[test]
+fn dry_run_never_copies_a_default_config() {
+    let f = Fixture::new();
+    let result = Command::new(env!("CARGO_BIN_EXE_transcodarr"))
+        .current_dir(f.0.path())
+        .args(["--dry-run", "in/clip.mkv", "--config", "missing.toml", "--default-config", "config.toml"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("can't read config missing.toml"));
+    assert!(!f.path("missing.toml").exists());
+}
+
+#[test]
+fn config_discovery_prefers_explicit_then_local_then_home() {
+    let f = Fixture::new();
+    let home = f.path("home");
+    let user_dir = home.join(".transcodarr");
+    let user_config = user_dir.join("transcodarr.toml");
+    fs::create_dir_all(&user_dir).unwrap();
+    fs::copy(f.path("config.toml"), &user_config).unwrap();
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_transcodarr"))
+            .current_dir(f.0.path())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let default_profile = |result| {
+        String::from_utf8(success(result).stdout)
+            .unwrap()
+            .lines()
+            .find(|line| line.contains("(default)"))
+            .unwrap()
+            .to_owned()
+    };
+    assert!(default_profile(cli(&["profiles"])).starts_with("hevc "));
+
+    f.config("profile = \"hevc\"", "profile = \"h264\"");
+    assert!(default_profile(cli(&["profiles", "--config", "config.toml"])).starts_with("h264 "));
+    let local = f.path("transcodarr.toml");
+    fs::copy(f.path("config.toml"), &local).unwrap();
+    assert!(default_profile(cli(&["profiles"])).starts_with("h264 "));
+    assert!(
+        default_profile(cli(&["profiles", "--config", user_config.to_str().unwrap()])).starts_with("hevc ")
+    );
+
+    fs::write(local, b"invalid local config").unwrap();
+    let result = cli(&["profiles"]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("transcodarr.toml:"));
+    let result = cli(&["profiles", "--config", "missing.toml"]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("can't read config missing.toml"));
+}
+
+#[test]
+fn missing_configs_in_scripts_require_an_explicit_template() {
+    let f = Fixture::new();
+    let home = f.path("home");
+    let command = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_transcodarr"));
+        cmd.current_dir(f.0.path()).env("HOME", &home).env("USERPROFILE", &home).args(args);
+        cmd
+    };
+    for args in [&["--dry-run", "in/clip.mkv"][..], &["run", "--config", "missing.toml"]] {
+        let result = command(args).output().unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("can't read config"));
+        assert!(!home.exists());
+        assert!(!f.path("transcodarr.toml").exists());
+    }
+
+    let result = command(&["run"]).output().unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("in a terminal to set up"));
+    assert!(!home.exists());
+
+    let log = f.path("first-run.log");
+    let child = command(&["run", "--default-config", "config.toml"])
+        .stderr(File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let mut watcher = Watcher { child, log };
+    watcher.until(|| f.path("in/.transcodarr-processing/.watch.lock").is_file());
+    let user_dir = home.join(".transcodarr");
+    assert_eq!(
+        fs::read(user_dir.join("transcodarr.toml")).unwrap(),
+        fs::read(f.path("config.toml")).unwrap()
+    );
+    let result = success(command(&["profiles"]).output().unwrap());
+    assert!(String::from_utf8_lossy(&result.stdout).contains("hevc (default)"));
+    let result = command(&["profiles", "--config", "./transcodarr.toml"]).output().unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("can't read config ./transcodarr.toml"));
+}
+
+#[test]
 fn truncated_input_is_retained_and_partial_output_is_withheld() {
     let f = Fixture::new();
     f.clip();

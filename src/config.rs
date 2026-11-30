@@ -1,6 +1,168 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+
+const CONFIG_FILE: &str = "transcodarr.toml";
+
+pub struct ConfigLocation {
+    pub path: PathBuf,
+    in_home: bool,
+}
+
+impl ConfigLocation {
+    pub fn resolve(explicit: Option<PathBuf>) -> crate::Result<Self> {
+        if let Some(path) = explicit {
+            return Ok(Self { path, in_home: false });
+        }
+        let local = PathBuf::from(CONFIG_FILE);
+        if config_exists(&local)? {
+            return Ok(Self { path: local, in_home: false });
+        }
+        let home = std::env::home_dir()
+            .filter(|path| path.is_absolute())
+            .ok_or("can't find your home directory, use --config FILE")?;
+        Ok(Self { path: home.join(".transcodarr").join(CONFIG_FILE), in_home: true })
+    }
+
+    pub fn initialize(&self, template: Option<&Path>, run: bool) -> crate::Result<()> {
+        if config_exists(&self.path)? {
+            return Ok(());
+        }
+        if let Some(template) = template {
+            let config = fs::read(template)
+                .map_err(|e| format!("can't read default config {}: {e}", template.display()))?;
+            if self.in_home {
+                fs::create_dir_all(self.path.parent().unwrap())?;
+            }
+            self.write_once(&config)?;
+        } else if self.in_home && run {
+            self.initialize_home()?;
+        }
+        Ok(())
+    }
+
+    fn initialize_home(&self) -> crate::Result<()> {
+        if !io::stdin().is_terminal() {
+            return Err(format!(
+                "no config at {}; run transcodarr run in a terminal to set up, or supply --config FILE or --default-config FILE",
+                self.path.display()
+            )
+            .into());
+        }
+        let dir = self.path.parent().unwrap();
+        let (input, output, profile) = ask_setup(dir, &mut io::stdin().lock(), &mut io::stderr().lock())?;
+        if input == output {
+            return Err("choose different input and output directories".into());
+        }
+        if input.starts_with(&self.path) || output.starts_with(&self.path) {
+            return Err(format!("choose media directories outside {}", self.path.display()).into());
+        }
+        let quote = |path: &Path| -> crate::Result<String> {
+            let path = path.to_str().ok_or("the media paths must be valid Unicode")?;
+            Ok(serde_json::to_string(path)?.replace('\u{7f}', "\\u007f"))
+        };
+        let config = format!(
+            r#"input = {}
+output = {}
+profile = "{profile}"
+delete_source = false
+
+[profiles.h264]
+ext = "mp4"
+args = ["-map", "0:V", "-map", "0:a?", "-c:v", "libx264", "-crf", "21", "-c:a", "aac", "-b:a", "160k"]
+
+[profiles.hevc]
+ext = "mkv"
+args = ["-map", "0:V", "-map", "0:a?", "-map", "0:s?", "-map", "0:t?", "-c:v", "libx265", "-crf", "24", "-c:a", "copy", "-c:s", "copy", "-c:t", "copy"]
+skip_codecs = ["hevc", "av1"]
+"#,
+            quote(&input)?,
+            quote(&output)?
+        );
+        if config_exists(&self.path)? {
+            return Ok(());
+        }
+        for folder in [input.as_path(), output.as_path(), dir] {
+            fs::create_dir_all(folder).map_err(|e| format!("can't create {}: {e}", folder.display()))?;
+        }
+        if fs::canonicalize(&input)? == fs::canonicalize(&output)? {
+            return Err("choose different input and output directories".into());
+        }
+        self.write_once(config.as_bytes())
+    }
+
+    fn write_once(&self, config: &[u8]) -> crate::Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = match options.open(&self.path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(e) => return Err(format!("can't create config {}: {e}", self.path.display()).into()),
+        };
+        if let Err(e) = file.write_all(config) {
+            drop(file);
+            let _ = fs::remove_file(&self.path);
+            return Err(format!("can't write config {}: {e}", self.path.display()).into());
+        }
+        eprintln!("wrote {}", self.path.display());
+        Ok(())
+    }
+}
+
+fn ask_setup(
+    dir: &Path,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> crate::Result<(PathBuf, PathBuf, String)> {
+    let mut answer = |prompt: &str| -> crate::Result<String> {
+        write!(output, "{prompt}: ")?;
+        output.flush()?;
+        let mut line = String::new();
+        if input.read_line(&mut line)? == 0 {
+            return Err("setup cancelled before all answers were entered".into());
+        }
+        Ok(line.trim().to_owned())
+    };
+    let mut folder = |label: &str, child: &str| -> crate::Result<PathBuf> {
+        let default = dir.join(child);
+        let value = answer(&format!("{label} [{}]", default.display()))?;
+        let path = Path::new(&value);
+        if value.is_empty() {
+            Ok(default)
+        } else if let Ok(relative) = path.strip_prefix("~") {
+            Ok(dir.parent().unwrap().join(relative))
+        } else {
+            Ok(std::path::absolute(path)?)
+        }
+    };
+    let source = folder("Input folder", "in")?;
+    let destination = folder("Output folder", "out")?;
+    let mut prompt = "Default profile (h264 for MP4, hevc for MKV) [h264]";
+    let profile = loop {
+        let value = answer(prompt)?.to_ascii_lowercase();
+        match value.as_str() {
+            "" => break "h264".to_owned(),
+            "h264" | "hevc" => break value,
+            _ => prompt = "Choose h264 or hevc [h264]",
+        }
+    };
+    Ok((source, destination, profile))
+}
+
+fn config_exists(path: &Path) -> crate::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("can't check config {}: {e}", path.display()).into()),
+    }
+}
 
 #[derive(Deserialize)]
 pub struct Config {
@@ -219,6 +381,32 @@ mod tests {
 
     const BASE: &str =
         "input = \"in\"\noutput = \"out\"\nprofile = \"p\"\n[profiles.p]\next = \"mkv\"\nargs = []\n";
+
+    #[test]
+    fn setup_accepts_paths_and_reprompts_for_unknown_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_dir = dir.path().join(".transcodarr");
+        let mut prompts = Vec::new();
+        let (input, output, profile) =
+            super::ask_setup(&app_dir, &mut &b"~/Videos\n\nunknown\nHEVC\n"[..], &mut prompts).unwrap();
+        assert_eq!(input, dir.path().join("Videos"));
+        assert_eq!(output, app_dir.join("out"));
+        assert_eq!(profile, "hevc");
+        assert!(String::from_utf8(prompts).unwrap().contains("Choose h264 or hevc"));
+        assert!(!app_dir.exists());
+    }
+
+    #[test]
+    fn setup_accepts_defaults_and_cancels_on_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output, profile) =
+            super::ask_setup(dir.path(), &mut &b"\n\n\n"[..], &mut Vec::new()).unwrap();
+        assert_eq!(input, dir.path().join("in"));
+        assert_eq!(output, dir.path().join("out"));
+        assert_eq!(profile, "h264");
+        let err = super::ask_setup(dir.path(), &mut &b"\n\n"[..], &mut Vec::new()).unwrap_err();
+        assert!(err.to_string().contains("setup cancelled"));
+    }
 
     #[test]
     fn vmaf_settings() {

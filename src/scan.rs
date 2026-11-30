@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-const PROCESSING: &str = ".transcodarr-processing";
+pub const PROCESSING: &str = ".transcodarr-processing";
 
 #[derive(Clone, Copy)]
 struct Observation {
@@ -208,10 +208,7 @@ fn process(
         Ok(Completed::Skipped("output already exists, kept the interrupted job's original".into()))
     } else {
         encode::probe(&cfg.ffprobe, &claimed, profile.ignore_errors).and_then(|source| {
-            if let Some(codec) = source
-                .video_codec()
-                .filter(|name| profile.skip_codecs.iter().any(|c| c.eq_ignore_ascii_case(name)))
-            {
+            if let Some(codec) = source.skipped_codec(profile) {
                 return Ok(Completed::Skipped(format!("already {codec}")));
             }
             eprintln!("encode {file} with {}", w.profile);
@@ -223,7 +220,7 @@ fn process(
                     "output": dest.path,
                     "profile": w.profile,
                     "input_args": profile.input_args,
-                    "args": profile.args.iter().cloned().chain(source.audio_args(profile)).collect::<Vec<_>>(),
+                    "args": source.output_args(profile),
                     "source": source,
                 }),
             );
@@ -335,21 +332,30 @@ fn list_videos(dir: &Path, extensions: Option<&[String]>, ignore: &[String]) -> 
     };
     let mut files: Vec<_> = entries
         .flatten()
-        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
-        .filter(|e| {
-            extensions.is_none_or(|allowed| {
-                let extension = ext(&e.path());
-                allowed.iter().any(|extn| extn.eq_ignore_ascii_case(&extension))
-            })
+        .filter_map(|e| {
+            let path = e.path();
+            if exclusion(&path, extensions, ignore).is_some() {
+                return None;
+            }
+            e.metadata().ok().filter(|m| m.is_file()).map(|m| (path, Stamp::from(m)))
         })
-        .filter(|e| {
-            let name = e.file_name().to_string_lossy().to_lowercase();
-            !ignore.iter().any(|pat| glob(&pat.to_lowercase(), &name))
-        })
-        .filter_map(|e| e.metadata().ok().filter(|m| m.is_file()).map(|m| (e.path(), Stamp::from(m))))
         .collect();
     files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     files
+}
+
+pub fn exclusion(path: &Path, extensions: Option<&[String]>, ignore: &[String]) -> Option<&'static str> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    if name.starts_with('.') {
+        return Some("hidden file");
+    }
+    if let Some(allowed) = extensions
+        && !allowed.iter().any(|extn| extn.eq_ignore_ascii_case(&ext(path)))
+    {
+        return Some("extension is outside the configured list");
+    }
+    let name = name.to_lowercase();
+    ignore.iter().any(|pat| glob(&pat.to_lowercase(), &name)).then_some("matches an ignore pattern")
 }
 
 fn glob(pat: &str, name: &str) -> bool {
